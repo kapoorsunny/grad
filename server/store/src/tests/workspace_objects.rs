@@ -5,11 +5,23 @@ use serde_json::json;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+const DATASET: &str = "ds_0123456789abcdef01234567";
+
+fn snapshot() -> DatasetRead {
+    DatasetRead {
+        dataset_id: DATASET.into(),
+        snapshot_version: 1,
+        part_id: 1,
+    }
+}
+
 const WS: &str = "11111111-2222-4333-8444-555555555555";
 
 #[derive(Default)]
 pub(super) struct Memory {
     stored: Mutex<Vec<(WorkspaceObject, ObjectVersion, Vec<u8>)>>,
+    dataset_reads: Mutex<Vec<DatasetRead>>,
+    dataset_writes: Mutex<Vec<DatasetWrite>>,
     reads: AtomicUsize,
     idle_pool_on_read: Option<deadpool_postgres::Pool>,
     stall_read: Option<tokio::sync::Notify>,
@@ -18,6 +30,26 @@ pub(super) struct Memory {
 }
 
 impl WorkspaceObjects for Memory {
+    fn put_dataset<'a>(
+        &'a self,
+        object: &'a WorkspaceObject,
+        assignment: DatasetWrite,
+        plaintext: Vec<u8>,
+    ) -> BoxFuture<'a, Result<ObjectVersion, StoreError>> {
+        self.dataset_writes.lock().unwrap().push(assignment);
+        self.put(object, plaintext)
+    }
+
+    fn get_dataset<'a>(
+        &'a self,
+        object: &'a WorkspaceObject,
+        assignment: DatasetRead,
+        version: &'a ObjectVersion,
+    ) -> BoxFuture<'a, Result<Vec<u8>, StoreError>> {
+        self.dataset_reads.lock().unwrap().push(assignment);
+        self.get(object, version)
+    }
+
     fn put<'a>(
         &'a self,
         object: &'a WorkspaceObject,
@@ -117,7 +149,7 @@ async fn published_references_round_trip_and_clear_their_intents() {
     let cloud = db
         .store
         .clone()
-        .with_workspace_objects(port.clone())
+        .with_encrypted_model_writes(port.clone())
         .unwrap();
     let mut client = cloud.db().await.unwrap();
     let tx = client.transaction().await.unwrap();
@@ -127,16 +159,36 @@ async fn published_references_round_trip_and_clear_their_intents() {
         .stage_workspace_object("local", Dataset, data.to_vec())
         .await
         .is_err());
-    for kind in [Dataset, Artifact, Checkpoint] {
+    let key = cloud
+        .stage_workspace_object(WS, Dataset, data.to_vec())
+        .await
+        .unwrap()
+        .publish_dataset(&tx, DATASET, 1)
+        .await
+        .unwrap();
+    assert!(Objects::path(&key).is_err());
+    assert_eq!(
+        get_dataset(&*port, WS, snapshot(), &key, size)
+            .await
+            .unwrap(),
+        data
+    );
+    for kind in [Artifact, Checkpoint] {
         let key = cloud
-            .stage_workspace_object(WS, kind, data.to_vec())
+            .stage_model(WS, kind, |_| async { Ok(data.to_vec()) })
             .await
             .unwrap()
             .publish(&tx)
             .await
             .unwrap();
         assert!(Objects::path(&key).is_err());
-        assert_eq!(get(&*port, WS, kind, &key, size).await.unwrap(), data);
+        assert_eq!(
+            cloud
+                .read_model(WS, kind, &key, &hash(data), size)
+                .await
+                .unwrap(),
+            data
+        );
     }
     tx.commit().await.unwrap();
     assert!(client
@@ -164,7 +216,12 @@ async fn trusted_reads_require_bound_identity_version_and_plaintext() {
         "/encrypted/v1/{}",
         json!({"object": object, "version": version})
     );
-    assert_eq!(get(&port, WS, Dataset, &key, size).await.unwrap(), data);
+    assert_eq!(
+        get_dataset(&port, WS, snapshot(), &key, size)
+            .await
+            .unwrap(),
+        data
+    );
     for invalid in [
         key.replace("immutable/0+v=", "null"),
         key.replace("immutable/0+v=", ""),
@@ -175,15 +232,17 @@ async fn trusted_reads_require_bound_identity_version_and_plaintext() {
         key.replace("dataset", "artifact"),
     ] {
         assert!(matches!(
-            get(&port, WS, Dataset, &invalid, size).await,
+            get_dataset(&port, WS, snapshot(), &invalid, size).await,
             Err(StoreError::InvalidPart)
         ));
     }
-    assert!(get(&port, WS, Dataset, &key, size + 1).await.is_err());
+    assert!(get_dataset(&port, WS, snapshot(), &key, size + 1)
+        .await
+        .is_err());
     assert_eq!(port.reads.load(Ordering::Relaxed), 1);
     port.stored.lock().unwrap()[0].2[0] ^= 1;
     assert!(matches!(
-        get(&port, WS, Dataset, &key, size).await,
+        get_dataset(&port, WS, snapshot(), &key, size).await,
         Err(StoreError::InvalidPart)
     ));
 }
@@ -369,6 +428,84 @@ async fn stalled_upload_releases_the_dataset_and_preserves_its_cleanup_intent() 
 }
 
 #[tokio::test]
+async fn dataset_transfers_identify_each_write_attempt_and_snapshot_part() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    db.store.migrate().await.unwrap();
+    let port = Arc::new(Memory::default());
+    let store = db
+        .store
+        .clone()
+        .with_workspace_objects(port.clone())
+        .unwrap();
+    let first = [json!({"id":"first","prompt":"synthetic"})];
+    let (dataset, _) = store
+        .push_encrypted_batch(WS, "canary", &first, json!({}), (None, None))
+        .await
+        .unwrap();
+    let id = dataset["id"].as_str().unwrap();
+    let next = [json!({"id":"next","prompt":"synthetic"})];
+    // Lose the catalog commit after PUT, then retry the same version by name.
+    let mut client = store.db().await.unwrap();
+    let tx = client.transaction().await.unwrap();
+    store.append_in(&tx, WS, id, &next, None).await.unwrap();
+    tx.rollback().await.unwrap();
+    store
+        .append_records(WS, "canary", &next, None)
+        .await
+        .unwrap();
+    let writes = port.dataset_writes.lock().unwrap().clone();
+    assert_eq!(writes.len(), 3);
+    for (write, version) in writes.iter().zip([1, 2, 2]) {
+        assert_eq!(write.dataset_id, id);
+        assert_eq!(write.proposed_version, version);
+        assert!(!write.intent_id.is_nil());
+    }
+    assert_ne!(writes[1].intent_id, writes[2].intent_id);
+    let intent: String = client
+        .query_one(
+            "SELECT key FROM grad_content_cleanup WHERE queued_at='infinity'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    let object = serde_json::to_string(&port.stored.lock().unwrap()[1].0).unwrap();
+    assert_eq!(
+        intent,
+        format!("/encrypted/pending/{}/{object}", writes[1].intent_id)
+    );
+
+    // Both parts are read under snapshot 2, including the part from version 1.
+    port.dataset_reads.lock().unwrap().clear();
+    let page = store
+        .page_records(WS, "canary", Some(2))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(page.records.len(), 2);
+    let expected: Vec<_> = client
+        .query(
+            "SELECT id FROM grad_dataset_parts WHERE dataset_id=$1 ORDER BY version",
+            &[&id],
+        )
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| DatasetRead {
+            dataset_id: id.to_owned(),
+            snapshot_version: 2,
+            part_id: row.get(0),
+        })
+        .collect();
+    assert_eq!(expected.len(), 2);
+    assert_eq!(*port.dataset_reads.lock().unwrap(), expected);
+    drop(client);
+    db.cleanup().await;
+}
+
+#[tokio::test]
 async fn record_pages_bind_by_resolved_name_and_release_the_pool_before_fetch() {
     let Some(db) = Database::new().await else {
         return;
@@ -489,7 +626,7 @@ async fn encrypted_writes_can_record_intents_with_every_publisher_connection_in_
                 .stage_workspace_object(WS, ObjectKind::Dataset, vec![i as u8])
                 .await
                 .unwrap()
-                .publish(&tx)
+                .publish_dataset(&tx, DATASET, 1)
                 .await
                 .unwrap();
             tx.commit().await.unwrap();
@@ -628,7 +765,11 @@ async fn check_intent_contention(table_lock: bool) {
             .await
             .unwrap();
         assert!(matches!(
-            tokio::time::timeout(std::time::Duration::from_secs(6), pending.publish(&tx)).await,
+            tokio::time::timeout(
+                std::time::Duration::from_secs(6),
+                pending.publish_dataset(&tx, DATASET, 1)
+            )
+            .await,
             Ok(Err(StoreError::Unavailable))
         ));
         tokio::time::timeout(std::time::Duration::from_secs(3), tx.rollback())
@@ -754,7 +895,7 @@ async fn failed_publication_retains_content_identity_for_reconciliation() {
         .stage_workspace_object(WS, ObjectKind::Dataset, data.to_vec())
         .await
         .unwrap();
-    pending.publish(&tx).await.unwrap();
+    pending.publish_dataset(&tx, DATASET, 1).await.unwrap();
     // Simulate failure after receipt validation but before SQL commit.
     tx.rollback().await.unwrap();
     // A concurrent successful publication must only clear its own intent.
@@ -763,7 +904,7 @@ async fn failed_publication_retains_content_identity_for_reconciliation() {
         .stage_workspace_object(WS, ObjectKind::Dataset, data.to_vec())
         .await
         .unwrap()
-        .publish(&tx)
+        .publish_dataset(&tx, DATASET, 1)
         .await
         .unwrap();
     tx.commit().await.unwrap();

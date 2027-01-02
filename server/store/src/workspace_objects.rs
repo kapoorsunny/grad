@@ -37,6 +37,23 @@ pub struct ObjectVersion {
     pub version_id: String,
 }
 
+/// The catalog snapshot being read. An older part can appear in many snapshots.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DatasetRead {
+    pub dataset_id: String,
+    pub snapshot_version: i32,
+    pub part_id: i64,
+}
+
+/// A single append attempt. Its cleanup intent can outlive the transaction
+/// and is never sufficient authorization on its own.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DatasetWrite {
+    pub dataset_id: String,
+    pub proposed_version: i32,
+    pub intent_id: Uuid,
+}
+
 pub trait WorkspaceObjects: Send + Sync {
     fn put<'a>(
         &'a self,
@@ -50,6 +67,25 @@ pub trait WorkspaceObjects: Send + Sync {
         object: &'a WorkspaceObject,
         version: &'a ObjectVersion,
     ) -> BoxFuture<'a, Result<Vec<u8>, StoreError>>;
+
+    /// Adapters that issue dataset admissions must bind the live append.
+    fn put_dataset<'a>(
+        &'a self,
+        object: &'a WorkspaceObject,
+        _assignment: DatasetWrite,
+        plaintext: Vec<u8>,
+    ) -> BoxFuture<'a, Result<ObjectVersion, StoreError>> {
+        self.put(object, plaintext)
+    }
+
+    fn get_dataset<'a>(
+        &'a self,
+        object: &'a WorkspaceObject,
+        _assignment: DatasetRead,
+        version: &'a ObjectVersion,
+    ) -> BoxFuture<'a, Result<Vec<u8>, StoreError>> {
+        self.get(object, version)
+    }
 
     fn staged_downloads(&self) -> Option<&dyn StagedDownloads> {
         None
@@ -167,28 +203,41 @@ pub(crate) struct PendingUpload<'a> {
     port: &'a dyn WorkspaceObjects,
     object: WorkspaceObject,
     plaintext: Vec<u8>,
+    intent_id: Uuid,
     intent: String,
 }
 
 impl PendingUpload<'_> {
-    pub(crate) async fn publish(
+    pub(crate) async fn publish_dataset(
         self,
         tx: &crate::db::Transaction<'_>,
+        dataset_id: &str,
+        proposed_version: i32,
     ) -> Result<String, StoreError> {
         // A dataset writer already holds the dataset lock. Fail before PUT
         // if another transaction owns the cleanup intent.
         claim_intent(tx, &self.intent).await?;
-        Ok(self.upload().await?.key)
+        let assignment = DatasetWrite {
+            dataset_id: dataset_id.to_owned(),
+            proposed_version,
+            intent_id: self.intent_id,
+        };
+        Ok(self.upload(Some(assignment)).await?.key)
     }
 
-    async fn upload(self) -> Result<PendingObject, StoreError> {
+    async fn upload(self, assignment: Option<DatasetWrite>) -> Result<PendingObject, StoreError> {
         let Self {
             port,
             object,
             plaintext,
             intent,
+            ..
         } = self;
-        let version = tokio::time::timeout(TRANSFER_TIMEOUT, port.put(&object, plaintext))
+        let write = match assignment {
+            Some(assignment) => port.put_dataset(&object, assignment, plaintext),
+            None => port.put(&object, plaintext),
+        };
+        let version = tokio::time::timeout(TRANSFER_TIMEOUT, write)
             .await
             .map_err(|_| StoreError::Unavailable)?
             .map_err(storage_error)?;
@@ -260,9 +309,9 @@ impl Store {
         // content. Commit independently before PUT. Publishers can hold every
         // ordinary connection, so never borrow one to record the intent.
         let pool = self.intent_pool.as_ref().ok_or(StoreError::Unavailable)?;
+        let intent_id = Uuid::new_v4();
         let intent = format!(
-            "/encrypted/pending/{}/{}",
-            Uuid::new_v4(),
+            "/encrypted/pending/{intent_id}/{}",
             serde_json::to_string(&object).map_err(|_| StoreError::Unavailable)?
         );
         {
@@ -285,19 +334,29 @@ impl Store {
             port,
             object,
             plaintext,
+            intent_id,
             intent,
         })
     }
 }
 
-pub(crate) async fn get(
+pub(crate) async fn get_dataset(
     port: &dyn WorkspaceObjects,
     ws: &str,
-    kind: ObjectKind,
+    assignment: DatasetRead,
     key: &str,
     bytes: i64,
 ) -> Result<Vec<u8>, StoreError> {
-    read(port, ws, kind, key, bytes, None).await
+    read(
+        port,
+        ws,
+        ObjectKind::Dataset,
+        key,
+        bytes,
+        None,
+        Some(assignment),
+    )
+    .await
 }
 
 async fn read(
@@ -307,9 +366,14 @@ async fn read(
     key: &str,
     bytes: i64,
     expected_sha: Option<&str>,
+    assignment: Option<DatasetRead>,
 ) -> Result<Vec<u8>, StoreError> {
     let Reference { object, version } = pinned_reference(ws, kind, key, bytes, expected_sha)?;
-    let plaintext = tokio::time::timeout(TRANSFER_TIMEOUT, port.get(&object, &version))
+    let fetch = match assignment {
+        Some(assignment) => port.get_dataset(&object, assignment, &version),
+        None => port.get(&object, &version),
+    };
+    let plaintext = tokio::time::timeout(TRANSFER_TIMEOUT, fetch)
         .await
         .map_err(|_| StoreError::Unavailable)?
         .map_err(|err| match err {
@@ -490,7 +554,7 @@ impl Store {
             .workspace_objects
             .as_deref()
             .ok_or(StoreError::Unsupported)?;
-        read(port, ws, kind, key, bytes, Some(sha))
+        read(port, ws, kind, key, bytes, Some(sha), None)
             .await
             .map_err(storage_error)
     }
@@ -510,7 +574,7 @@ impl Store {
         bounded_staging(self.staging_slots.clone(), |slot| async move {
             self.stage_workspace_object(ws, kind, read(slot).await?)
                 .await?
-                .upload()
+                .upload(None)
                 .await
         })
         .await

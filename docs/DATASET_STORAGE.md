@@ -70,8 +70,16 @@ Filtering, rendering and exporting encrypted parts return HTTP 409
 The optional `DatasetTransport` uses mutual TLS to the fixed internal data
 service with a dedicated trust root and no redirects, proxy or HTTP retries.
 It needs a trusted admission callback bound to the authenticated actor, exact
-object and client certificate. No customer bearer or workspace key travels on
-this channel. Install readers everywhere before enrolling a writer. This
+object and client certificate. The callback also receives the resolved dataset
+ID and either the requested snapshot and catalog part ID or the proposed
+version and unique upload intent ID. This context stays off the transfer
+headers. Verify live access and active part membership for reads, including
+the immutable object receipt. For writes, verify the live append independently.
+A cleanup intent survives rollback and cannot authorize a retry. The callback
+receives a cancellation signal for the lifetime of the transfer. Stop confirming
+the request when it ends and enforce the grant deadline independently.
+No customer bearer or workspace key travels on this channel.
+Install readers everywhere before enrolling a writer. This
 transport handles only inline dataset parts. It does not enable worker access,
 model storage or decryption of exports.
 

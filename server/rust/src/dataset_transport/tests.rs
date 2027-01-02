@@ -18,6 +18,22 @@ fn pin() -> ObjectVersion {
     }
 }
 
+fn read_assignment() -> DatasetRead {
+    DatasetRead {
+        dataset_id: "ds_abc0123456789abc01234567".into(),
+        snapshot_version: 12,
+        part_id: 48,
+    }
+}
+
+fn write_assignment() -> DatasetWrite {
+    DatasetWrite {
+        dataset_id: read_assignment().dataset_id,
+        proposed_version: 13,
+        intent_id: Uuid::new_v4(),
+    }
+}
+
 fn transport(admit: Box<Admit>) -> DatasetTransport {
     DatasetTransport {
         client: Client::builder().no_proxy().build().unwrap(),
@@ -31,7 +47,7 @@ fn transport_requires_private_trust_and_an_identity() {
         DatasetTransport::new(
             b"not a CA",
             b"no identity",
-            Box::new(|_| panic!("unexpected admission"))
+            Box::new(|_, _| panic!("unexpected admission"))
         ),
         Err(StoreError::Configuration)
     ));
@@ -39,52 +55,138 @@ fn transport_requires_private_trust_and_an_identity() {
 
 #[tokio::test]
 async fn invalid_bindings_fail_before_admission() {
-    let service = transport(Box::new(|_| panic!("unexpected admission")));
+    let service = transport(Box::new(|_, _| panic!("unexpected admission")));
     for data in [b"ab".to_vec(), b"abd".to_vec()] {
         assert!(matches!(
-            service.put(&object(), data).await,
+            service
+                .put_dataset(&object(), write_assignment(), data)
+                .await,
             Err(StoreError::InvalidPart)
         ));
     }
     for kind in [ObjectKind::Artifact, ObjectKind::Checkpoint] {
         let other = WorkspaceObject { kind, ..object() };
         assert!(matches!(
-            service.put(&other, b"abc".to_vec()).await,
+            service
+                .put_dataset(&other, write_assignment(), b"abc".to_vec())
+                .await,
             Err(StoreError::InvalidPart)
         ));
         assert!(matches!(
-            service.get(&other, &pin()).await,
+            service.get_dataset(&other, read_assignment(), &pin()).await,
             Err(StoreError::InvalidPart)
         ));
     }
     for bytes in [0, INLINE + 1] {
         let invalid = WorkspaceObject { bytes, ..object() };
         assert!(matches!(
-            service.get(&invalid, &pin()).await,
+            service
+                .get_dataset(&invalid, read_assignment(), &pin())
+                .await,
             Err(StoreError::InvalidPart)
         ));
     }
 }
 
 #[tokio::test]
-async fn admission_denial_stops_the_exact_read_or_write_before_network_io() {
+async fn missing_or_invalid_assignment_fails_before_admission() {
+    let service = transport(Box::new(|_, _| panic!("unexpected admission")));
+    assert!(matches!(
+        service.put(&object(), b"abc".to_vec()).await,
+        Err(StoreError::InvalidPart)
+    ));
+    assert!(matches!(
+        service.get(&object(), &pin()).await,
+        Err(StoreError::InvalidPart)
+    ));
+    for read in [
+        DatasetRead {
+            dataset_id: "dataset-name".into(),
+            ..read_assignment()
+        },
+        DatasetRead {
+            snapshot_version: 0,
+            ..read_assignment()
+        },
+        DatasetRead {
+            part_id: -1,
+            ..read_assignment()
+        },
+    ] {
+        assert!(matches!(
+            service.get_dataset(&object(), read, &pin()).await,
+            Err(StoreError::InvalidPart)
+        ));
+    }
+    for write in [
+        DatasetWrite {
+            dataset_id: "ds_".into(),
+            ..write_assignment()
+        },
+        DatasetWrite {
+            proposed_version: 0,
+            ..write_assignment()
+        },
+        DatasetWrite {
+            intent_id: Uuid::nil(),
+            ..write_assignment()
+        },
+    ] {
+        assert!(matches!(
+            service.put_dataset(&object(), write, b"abc".to_vec()).await,
+            Err(StoreError::InvalidPart)
+        ));
+    }
+}
+
+#[tokio::test]
+async fn admission_checks_the_assignment_without_exposing_it_on_the_wire() {
     let dataset = object();
     for read in [false, true] {
         let mut expected = json!({"object":dataset});
         if read {
             expected["version"] = json!({"workspaceKeyVersion":2, "versionId":"immutable/2+="});
         }
-        let service = transport(Box::new(move |target| {
-            assert_eq!(serde_json::to_value(target).unwrap(), expected);
+        let write = write_assignment();
+        let expected_write = write.clone();
+        let service = transport(Box::new(move |target, ended| {
+            assert!(!ended.is_cancelled());
+            assert_eq!(serde_json::to_value(&target).unwrap(), expected);
+            match target {
+                DatasetTarget::Read { assignment, .. } => assert_eq!(assignment, read_assignment()),
+                DatasetTarget::Write { assignment, .. } => assert_eq!(assignment, expected_write),
+            }
             Box::pin(async { Err(StoreError::Conflict) })
         }));
         let result = if read {
-            service.get(&dataset, &pin()).await.map(drop)
+            service
+                .get_dataset(&dataset, read_assignment(), &pin())
+                .await
+                .map(drop)
         } else {
-            service.put(&dataset, b"abc".to_vec()).await.map(drop)
+            service
+                .put_dataset(&dataset, write, b"abc".to_vec())
+                .await
+                .map(drop)
         };
         assert!(matches!(result, Err(StoreError::Conflict)));
     }
+}
+
+#[tokio::test]
+async fn dropping_a_transfer_ends_its_live_assignment_even_during_admission() {
+    let (send, mut receive) = tokio::sync::mpsc::unbounded_channel();
+    let service = transport(Box::new(move |_, ended| {
+        send.send(ended).unwrap();
+        Box::pin(std::future::pending())
+    }));
+    let object = object();
+    let mut write = service.put_dataset(&object, write_assignment(), b"abc".to_vec());
+    assert!(futures_util::poll!(&mut write).is_pending());
+    let ended = receive.try_recv().unwrap();
+    assert!(!ended.is_cancelled());
+    drop(write);
+    assert!(ended.is_cancelled());
 }
 
 #[tokio::test]

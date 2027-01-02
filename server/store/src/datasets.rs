@@ -608,7 +608,7 @@ impl Store {
                 let key = self
                     .stage_workspace_object(workspace, ObjectKind::Dataset, bytes)
                     .await?
-                    .publish(tx)
+                    .publish_dataset(tx, id, version)
                     .await?;
                 (key, None)
             } else {
@@ -756,7 +756,7 @@ impl Store {
         io: &mut AppendIo,
     ) -> Result<(Vec<Value>, Option<usize>), StoreError> {
         let rows = io.wait(Self::part_rows(tx, id, version)).await?;
-        self.read_part_rows(ws, rows, mode, io).await
+        self.read_part_rows(ws, id, version, rows, mode, io).await
     }
 
     async fn part_rows(
@@ -765,7 +765,7 @@ impl Store {
         version: i32,
     ) -> Result<Vec<tokio_postgres::Row>, tokio_postgres::Error> {
         tx.query(
-            "SELECT key,sha256,format,resets,bytes FROM grad_dataset_parts
+            "SELECT id,key,sha256,format,resets,bytes FROM grad_dataset_parts
              WHERE dataset_id=$1 AND version<=$2 ORDER BY version,batch,id",
             &[&id, &version],
         )
@@ -775,6 +775,8 @@ impl Store {
     async fn read_part_rows(
         &self,
         ws: &str,
+        dataset_id: &str,
+        snapshot_version: i32,
         rows: Vec<tokio_postgres::Row>,
         mode: PartRead,
         io: &mut AppendIo,
@@ -853,10 +855,14 @@ impl Store {
                             .as_deref()
                             .ok_or(StoreError::Unavailable)?;
                         // The workspace adapter already enforces the transfer timeout.
-                        io.charge(workspace_objects::get(
+                        io.charge(workspace_objects::get_dataset(
                             port,
                             ws,
-                            ObjectKind::Dataset,
+                            workspace_objects::DatasetRead {
+                                dataset_id: dataset_id.to_owned(),
+                                snapshot_version,
+                                part_id: row.try_get("id")?,
+                            },
                             &key,
                             row.try_get("bytes")?,
                         ))
@@ -1000,7 +1006,14 @@ impl Store {
         drop(client);
 
         let (records, _) = self
-            .read_part_rows(workspace, rows, mode, &mut AppendIo(None))
+            .read_part_rows(
+                workspace,
+                &id,
+                version as i32,
+                rows,
+                mode,
+                &mut AppendIo(None),
+            )
             .await?;
         let records = segments::merge(records);
         Ok(Some(DatasetRecords {

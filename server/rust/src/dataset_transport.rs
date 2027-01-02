@@ -3,13 +3,16 @@
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use futures_util::future::BoxFuture;
 use grad_store::{
-    workspace_objects::{ObjectKind, ObjectVersion, WorkspaceObject, WorkspaceObjects},
+    workspace_objects::{
+        DatasetRead, DatasetWrite, ObjectKind, ObjectVersion, WorkspaceObject, WorkspaceObjects,
+    },
     StoreError,
 };
 use reqwest::{Client, Identity};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{borrow::Cow, sync::Arc, time::Duration};
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 const ORIGIN: &str = "https://data.gradiated.svc:3446";
@@ -120,17 +123,40 @@ impl crate::AppState {
     }
 }
 
+/// The assignment is for the trusted admission callback only. The private
+/// transfer protocol carries just the object and, for reads, its receipt.
 #[derive(Clone, Serialize)]
-pub struct DatasetTarget {
-    pub object: WorkspaceObject,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub version: Option<ObjectVersion>,
+#[serde(untagged)]
+pub enum DatasetTarget {
+    Read {
+        object: WorkspaceObject,
+        version: ObjectVersion,
+        #[serde(skip)]
+        assignment: DatasetRead,
+    },
+    Write {
+        object: WorkspaceObject,
+        #[serde(skip)]
+        assignment: DatasetWrite,
+    },
 }
 
-/// None for version requests a write. Reads must name an immutable version.
-/// The returned one-use admission is bound to this Grad instance's certificate.
-pub type Admit =
-    dyn Fn(DatasetTarget) -> BoxFuture<'static, Result<Uuid, StoreError>> + Send + Sync;
+fn dataset_id(id: &str) -> bool {
+    id.strip_prefix("ds_").is_some_and(|suffix| {
+        suffix.len() == 24
+            && suffix
+                .bytes()
+                .all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
+/// Verify the assignment against live Grad state and bind the one-use
+/// admission to this exact operation, actor and Grad instance certificate.
+/// Stop confirming the request when the transfer ends or its future is dropped.
+/// The signal never replaces the issuer's expiry or independent checks.
+pub type Admit = dyn Fn(DatasetTarget, CancellationToken) -> BoxFuture<'static, Result<Uuid, StoreError>>
+    + Send
+    + Sync;
 
 pub struct DatasetTransport {
     client: Client,
@@ -162,24 +188,38 @@ impl DatasetTransport {
 
     async fn transfer(
         &self,
-        object: &WorkspaceObject,
-        version: Option<&ObjectVersion>,
+        target: DatasetTarget,
         payload: Vec<u8>,
     ) -> Result<Vec<u8>, StoreError> {
+        let (object, op, limit) = match &target {
+            DatasetTarget::Read {
+                object, assignment, ..
+            } if dataset_id(&assignment.dataset_id)
+                && assignment.snapshot_version > 0
+                && assignment.part_id > 0 =>
+            {
+                (object, "read", object.bytes)
+            }
+            DatasetTarget::Write { object, assignment }
+                if dataset_id(&assignment.dataset_id)
+                    && assignment.proposed_version > 0
+                    && assignment.intent_id.get_version() == Some(uuid::Version::Random)
+                    && assignment.intent_id.get_variant() == uuid::Variant::RFC4122 =>
+            {
+                (object, "write", 8192)
+            }
+            _ => return Err(StoreError::InvalidPart),
+        };
         if object.kind != ObjectKind::Dataset || !(1..=INLINE).contains(&object.bytes) {
             return Err(StoreError::InvalidPart);
         }
-        let target = DatasetTarget {
-            object: object.clone(),
-            version: version.cloned(),
-        };
         let reference = serde_json::to_vec(&target).map_err(|_| StoreError::InvalidPart)?;
-        let id = (self.admit)(target).await?;
-        let (op, limit) = if version.is_some() {
-            ("read", object.bytes)
-        } else {
-            ("write", 8192)
-        };
+        let ended = CancellationToken::new();
+        let _on_end = ended.clone().drop_guard();
+        let id = (self.admit)(target, ended.clone()).await?;
+        if ended.is_cancelled() {
+            return Err(StoreError::Unavailable);
+        }
         let response = self
             .client
             .post(format!("{ORIGIN}/v1/datasets/{op}"))
@@ -191,7 +231,7 @@ impl DatasetTransport {
             .send()
             .await
             .map_err(|_| StoreError::Unavailable)?;
-        receive(response, limit, version.is_some()).await
+        receive(response, limit, op == "read").await
     }
 }
 
@@ -230,7 +270,24 @@ async fn receive(
 impl WorkspaceObjects for DatasetTransport {
     fn put<'a>(
         &'a self,
+        _: &'a WorkspaceObject,
+        _: Vec<u8>,
+    ) -> BoxFuture<'a, Result<ObjectVersion, StoreError>> {
+        Box::pin(async { Err(StoreError::InvalidPart) })
+    }
+
+    fn get<'a>(
+        &'a self,
+        _: &'a WorkspaceObject,
+        _: &'a ObjectVersion,
+    ) -> BoxFuture<'a, Result<Vec<u8>, StoreError>> {
+        Box::pin(async { Err(StoreError::InvalidPart) })
+    }
+
+    fn put_dataset<'a>(
+        &'a self,
         object: &'a WorkspaceObject,
+        assignment: DatasetWrite,
         data: Vec<u8>,
     ) -> BoxFuture<'a, Result<ObjectVersion, StoreError>> {
         Box::pin(async move {
@@ -240,19 +297,29 @@ impl WorkspaceObjects for DatasetTransport {
             {
                 return Err(StoreError::InvalidPart);
             }
-            let receipt = self.transfer(object, None, data).await?;
+            let target = DatasetTarget::Write {
+                object: object.clone(),
+                assignment,
+            };
+            let receipt = self.transfer(target, data).await?;
             serde_json::from_slice(&receipt).map_err(|_| StoreError::InvalidPart)
         })
     }
 
-    fn get<'a>(
+    fn get_dataset<'a>(
         &'a self,
         object: &'a WorkspaceObject,
+        assignment: DatasetRead,
         version: &'a ObjectVersion,
     ) -> BoxFuture<'a, Result<Vec<u8>, StoreError>> {
         Box::pin(async move {
             // The store verifies the complete digest and length before use.
-            self.transfer(object, Some(version), Vec::new()).await
+            let target = DatasetTarget::Read {
+                object: object.clone(),
+                version: version.clone(),
+                assignment,
+            };
+            self.transfer(target, Vec::new()).await
         })
     }
 }
