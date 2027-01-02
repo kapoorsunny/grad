@@ -50,14 +50,15 @@
 {{- if ne .Values.cloud.jwtIssuer "https://api.gradiated.com" -}}
 {{- fail "Private exchange requires cloud.jwtIssuer=https://api.gradiated.com without a trailing slash" -}}
 {{- end -}}
-{{- if ne .Values.cloud.tokenEndpointAudience "https://api.gradiated.com/api/auth/oauth2/token" -}}
-{{- fail "Keep cloud.tokenEndpointAudience on the product issuer" -}}
-{{- end -}}
 {{- $training := "api-training-internal.gradiated.svc" -}}
 {{- $https := printf "https://%s" $training -}}
 {{- $http := printf "http://%s:3005" $training -}}
 {{- $internal := trimSuffix "/" .Values.cloud.internalApiUrl -}}
 {{- $token := .Values.cloud.tokenUrl -}}
+{{- if $token -}}
+{{- if ne .Values.cloud.tokenEndpointAudience "https://api.gradiated.com/api/auth/oauth2/token" -}}
+{{- fail "Keep cloud.tokenEndpointAudience on the product issuer" -}}
+{{- end -}}
 {{- if eq $internal $http -}}
 {{- if ne $token (printf "%s/api/auth/oauth2/token" $http) -}}
 {{- fail "Private exchange requires the product token endpoint on the training listener" -}}
@@ -67,6 +68,9 @@
 {{- fail "Private exchange requires the HTTPS product token endpoint on the training listener" -}}
 {{- end -}}
 {{- else -}}
+{{- fail "Private exchange requires the product training listener for cloud.internalApiUrl" -}}
+{{- end -}}
+{{- else if not (or (eq $internal $http) (eq $internal $https) (eq $internal (printf "%s:443" $https))) -}}
 {{- fail "Private exchange requires the product training listener for cloud.internalApiUrl" -}}
 {{- end -}}
 {{- range $key := list "AUTH_MODE" "GRAD_CLOUD_INTERNAL_AUDIENCE" "GRAD_CLOUD_TRAINING_AUDIENCE" "GRAD_CLOUD_CLIENT_ID" "GRAD_CLOUD_CLIENT_ASSERTION_FILE" "GRAD_CLOUD_TOKEN_URL" "GRAD_CLOUD_JWT_ISSUER" "CLOUD_INTERNAL_API_URL" -}}
@@ -246,8 +250,8 @@ spec:
             - {name: {{ $name }}, value: {{ . | quote }}}
             {{- end }}
             {{- end }}
-            {{- if or (eq .Values.api.billingMode "cloud") .Values.cloud.internalApiUrl }}
-            {{- $_ := required "cloud.tokenUrl is required with api.billingMode=cloud or cloud.internalApiUrl" .Values.cloud.tokenUrl }}
+            {{- if and (or (eq .Values.api.billingMode "cloud") .Values.cloud.internalApiUrl) (not $delegation) }}
+            {{- $_ := required "cloud.tokenUrl is required with api.billingMode=cloud or cloud.internalApiUrl unless cloud.delegationCAConfigMap is set" .Values.cloud.tokenUrl }}
             {{- end }}
             {{- with .Values.cloud.tokenUrl }}
             - {name: GRAD_CLOUD_TOKEN_URL, value: {{ . | quote }}}
@@ -255,6 +259,9 @@ spec:
             - {name: GRAD_CLOUD_CLIENT_ASSERTION_FILE, value: /var/run/secrets/gradiated/token-endpoint/token}
             {{- end }}
             {{- if $delegation }}
+            {{- if not .Values.cloud.tokenUrl }}
+            - {name: GRAD_CLOUD_CLIENT_ID, value: {{ .Values.cloud.clientId | quote }}}
+            {{- end }}
             - {name: GRAD_CLOUD_DELEGATION_CA_FILE, value: /var/run/secrets/gradiated/delegation/ca.crt}
             - {name: GRAD_CLOUD_DELEGATION_ASSERTION_FILE, value: /var/run/secrets/gradiated/delegation/token}
             {{- end }}

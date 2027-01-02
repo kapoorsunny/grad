@@ -149,6 +149,15 @@ pub(super) fn product_endpoint(endpoint: &reqwest::Url) -> bool {
         && endpoint.query().is_none()
 }
 
+fn internal_endpoint(url: &reqwest::Url) -> bool {
+    matches!(
+        (url.scheme(), url.port_or_known_default()),
+        ("http", Some(3005)) | ("https", Some(443))
+    ) && url.host_str() == Some("api-training-internal.gradiated.svc")
+        && url.path() == "/"
+        && url.query().is_none()
+}
+
 const SERVICE_SCOPES: &[&str] = &[
     "billing:prices",
     "billing:check",
@@ -218,13 +227,7 @@ impl DeploymentExchange {
             _ => return Err(invalid()),
         };
         let resource = format!("{issuer}/internal");
-        let product = get("GRAD_CLOUD_CLIENT_ASSERTION_FILE")
-            .map(PathBuf::from)
-            .ok_or_else(invalid)?;
         let internal = get("CLOUD_INTERNAL_API_URL")
-            .and_then(|s| base(&s))
-            .ok_or_else(invalid)?;
-        let endpoint = get("GRAD_CLOUD_TOKEN_URL")
             .and_then(|s| base(&s))
             .ok_or_else(invalid)?;
         if !ca.is_absolute()
@@ -234,20 +237,33 @@ impl DeploymentExchange {
             || issuer != "https://api.gradiated.com"
             || get("GRAD_CLOUD_CLIENT_ID").is_some_and(|id| id != "service:grad")
             || get("GRAD_CLOUD_INTERNAL_AUDIENCE").is_some_and(|v| v != resource)
-            || !product.is_absolute()
-            || endpoint.origin() != internal.origin()
-            || !product_endpoint(&endpoint)
-            || internal.path() != "/"
-            || internal.query().is_some()
+            || !internal_endpoint(&internal)
         {
             return Err(invalid());
         }
         if !std::fs::read_to_string(&assertion)
             .is_ok_and(|s| projection_allowed(&s, Some(PRIVATE_AUDIENCE)))
-            || !std::fs::read_to_string(&product)
-                .is_ok_and(|s| projection_allowed(&s, Some(PRODUCT_AUDIENCE)))
         {
             return Err(invalid());
+        }
+        match (
+            get("GRAD_CLOUD_CLIENT_ASSERTION_FILE"),
+            get("GRAD_CLOUD_TOKEN_URL"),
+        ) {
+            (None, None) => {}
+            (Some(product), Some(endpoint)) => {
+                let product = PathBuf::from(product);
+                let endpoint = base(&endpoint).ok_or_else(invalid)?;
+                if !product.is_absolute()
+                    || endpoint.origin() != internal.origin()
+                    || !product_endpoint(&endpoint)
+                    || !std::fs::read_to_string(&product)
+                        .is_ok_and(|s| projection_allowed(&s, Some(PRODUCT_AUDIENCE)))
+                {
+                    return Err(invalid());
+                }
+            }
+            _ => return Err(invalid()),
         }
         let client = build_private_client(&ca).map_err(|_| invalid())?;
         Ok(Some(Self {
@@ -561,6 +577,77 @@ IU1rI5PXvOYRgQlfZ4nQlR8=
         ] {
             assert!(read(root, file).is_err());
         }
+    }
+
+    #[test]
+    fn allows_private_only_without_product_token_settings() {
+        let temp = tempfile::tempdir().unwrap();
+        let ca = temp.path().join("ca.crt");
+        let assertion = temp.path().join("token");
+        let product = temp.path().join("product");
+        std::fs::write(
+            &ca,
+            "-----BEGIN CERTIFICATE-----
+MIIBjTCCATOgAwIBAgIUQD3w4cd39wu7xp49CmrqXvzmvQkwCgYIKoZIzj0EAwIw
+HDEaMBgGA1UEAwwRZ3JhZC10ZXN0LmludmFsaWQwHhcNMjcwMTAxMDg1MTU0WhcN
+MzYxMjI5MDg1MTU0WjAcMRowGAYDVQQDDBFncmFkLXRlc3QuaW52YWxpZDBZMBMG
+ByqGSM49AgEGCCqGSM49AwEHA0IABJUP6r+VVnx9AzR4jtWlfY1Qx+gjPiNi8v0H
+mFQhrzitk+NXCuJU6nEHtWiKQS/cUqAvlnd1vsxajPQDsooLvSKjUzBRMB0GA1Ud
+DgQWBBQQ4GAHeHAlLIz9gzmmFnUEou19iTAfBgNVHSMEGDAWgBQQ4GAHeHAlLIz9
+gzmmFnUEou19iTAPBgNVHRMBAf8EBTADAQH/MAoGCCqGSM49BAMCA0gAMEUCICwY
+PZGt02ro3QAqXvU+FfWSEnZPUztoEfg5JNZRZ7F+AiEAhTxW1FlK2khI6twD41fj
+IU1rI5PXvOYRgQlfZ4nQlR8=
+-----END CERTIFICATE-----
+",
+        )
+        .unwrap();
+        std::fs::write(&assertion, projected(json!([PRIVATE_AUDIENCE]))).unwrap();
+        std::fs::write(&product, projected(json!([PRODUCT_AUDIENCE]))).unwrap();
+
+        let read = |internal: &str, token_url: Option<&str>, product_file: Option<&str>| {
+            DeploymentExchange::read(
+                &|name| {
+                    match name {
+                        "CLOUD_INTERNAL_API_URL" => Some(internal),
+                        "GRAD_CLOUD_TOKEN_URL" => token_url,
+                        "GRAD_CLOUD_CLIENT_ASSERTION_FILE" => product_file,
+                        "GRAD_CLOUD_DELEGATION_CA_FILE" => ca.to_str(),
+                        "GRAD_CLOUD_DELEGATION_ASSERTION_FILE" => assertion.to_str(),
+                        _ => None,
+                    }
+                    .map(str::to_owned)
+                },
+                PRODUCT,
+                PRODUCT,
+            )
+        };
+
+        assert!(matches!(
+            read(
+                "http://api-training-internal.gradiated.svc:3005",
+                None,
+                None
+            ),
+            Ok(Some(_))
+        ));
+        assert!(matches!(
+            read("https://api-training-internal.gradiated.svc", None, None),
+            Ok(Some(_))
+        ));
+        // Reject half-configured legacy product settings or untrusted internal origin.
+        assert!(read(
+            "http://api-training-internal.gradiated.svc:3005",
+            Some(PRODUCT_ENDPOINT),
+            None
+        )
+        .is_err());
+        assert!(read(
+            "http://api-training-internal.gradiated.svc:3005",
+            None,
+            product.to_str()
+        )
+        .is_err());
+        assert!(read("https://evil.example.com", None, None).is_err());
     }
 
     #[test]

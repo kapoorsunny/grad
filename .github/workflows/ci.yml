@@ -692,7 +692,7 @@ jobs:
             --set cloud.internalApiUrl=http://api-training-internal.gradiated.svc:3005,cloud.jwtIssuer=https://api.gradiated.com \
             --set cloud.tokenUrl=http://api-training-internal.gradiated.svc:3005/api/auth/oauth2/token)
           refuses "private deployment exchange outside Cloud" "${delegation[@]}" --set api.authMode=api_key
-          refuses "private exchange without product issuer" "${delegation[@]}" --set cloud.tokenUrl=
+          refuses "private-only exchange with non-training internalApiUrl" "${delegation[@]}" --set cloud.tokenUrl=,cloud.internalApiUrl=https://api.gradiated.com
           refuses "private exchange with another identity" "${delegation[@]}" --set serviceAccount.name=other
           refuses "private audience for product credentials" "${delegation[@]}" --set cloud.tokenEndpointAudience=https://auth.gradiated.svc/api/auth/oauth2/token
           refuses "private service as login issuer" "${delegation[@]}" --set cloud.jwtIssuer=https://auth.gradiated.svc
@@ -707,6 +707,13 @@ jobs:
           helm template grad "$chart" "${delegation[@]}" --show-only templates/api-deployment.yaml > "$RUNNER_TEMP/delegation.yaml"
           for want in 'GRAD_CLOUD_DELEGATION_CA_FILE, value: /var/run/secrets/gradiated/delegation/ca.crt' 'GRAD_CLOUD_DELEGATION_ASSERTION_FILE, value: /var/run/secrets/gradiated/delegation/token' 'mountPath: /var/run/secrets/gradiated/delegation, readOnly: true' 'name: "delegation-ca-r1"' 'audience: "https://auth.gradiated.svc/api/auth/oauth2/token"' 'expirationSeconds: 600' 'audience: "https://api.gradiated.com/api/auth/oauth2/token"'; do
             grep -qF "$want" "$RUNNER_TEMP/delegation.yaml" || { echo "missing delegation setting $want"; exit 1; }
+          done
+          helm template grad "$chart" "${delegation[@]}" --set cloud.tokenUrl= --show-only templates/api-deployment.yaml > "$RUNNER_TEMP/delegation-private-only.yaml"
+          for want in 'GRAD_CLOUD_DELEGATION_CA_FILE, value: /var/run/secrets/gradiated/delegation/ca.crt' 'GRAD_CLOUD_DELEGATION_ASSERTION_FILE, value: /var/run/secrets/gradiated/delegation/token' 'GRAD_CLOUD_CLIENT_ID, value: "service:grad"' 'CLOUD_INTERNAL_API_URL, value: "http://api-training-internal.gradiated.svc:3005"' 'audience: "https://auth.gradiated.svc/api/auth/oauth2/token"'; do
+            grep -qF "$want" "$RUNNER_TEMP/delegation-private-only.yaml" || { echo "missing private-only delegation setting $want"; exit 1; }
+          done
+          for forbid in 'GRAD_CLOUD_TOKEN_URL' 'GRAD_CLOUD_CLIENT_ASSERTION_FILE' 'name: token-endpoint' 'audience: "https://api.gradiated.com/api/auth/oauth2/token"'; do
+            if grep -qF "$forbid" "$RUNNER_TEMP/delegation-private-only.yaml"; then echo "unexpected legacy token setting $forbid in private-only render"; exit 1; fi
           done
           for mode in compat private-only; do
             helm template grad "$chart" "${mcp[@]}" --set cloud.mcpIssuerMode="$mode" --show-only templates/api-deployment.yaml > "$RUNNER_TEMP/mcp.yaml"
